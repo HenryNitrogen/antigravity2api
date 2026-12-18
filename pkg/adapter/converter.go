@@ -70,40 +70,55 @@ func cleanJSONSchema(schema any) any {
 
 	case map[string]any:
 		cleaned := make(map[string]any)
+		nullable := false
 
 		for key, val := range v {
 			// Handle type field (normalize to uppercase, resolve union types)
 			if key == "type" {
+				var types []string
 				switch tv := val.(type) {
 				case string:
-					cleaned["type"] = strings.ToUpper(tv)
+					types = []string{tv}
 				case []any:
-					// e.g. ["string", "null"] -> pick non-null type
-					var chosen string
 					for _, item := range tv {
-						if s, ok := item.(string); ok && s != "null" {
-							chosen = s
-							break
+						if s, ok := item.(string); ok {
+							types = append(types, s)
 						}
 					}
-					if chosen == "" && len(tv) > 0 {
-						if s, ok := tv[0].(string); ok {
-							chosen = s
-						}
-					}
-					if chosen == "" {
-						chosen = "STRING"
-					}
-					cleaned["type"] = strings.ToUpper(chosen)
-				default:
-					cleaned["type"] = "STRING"
+				case []string:
+					types = tv
 				}
+
+				// e.g. ["string", "null"] -> pick non-null type and mark nullable
+				var chosen string
+				hasNull := false
+				for _, t := range types {
+					if strings.EqualFold(t, "null") {
+						hasNull = true
+						continue
+					}
+					if chosen == "" && t != "" {
+						chosen = t
+					}
+				}
+				if chosen == "" && len(types) > 0 {
+					chosen = types[0]
+				}
+				if chosen == "" {
+					chosen = "string"
+				}
+				if hasNull && !strings.EqualFold(chosen, "null") {
+					nullable = true
+				}
+				cleaned["type"] = strings.ToUpper(chosen)
 				continue
 			}
 
 			// Handle const -> enum
 			if key == "const" {
-				cleaned["enum"] = []any{val}
+				if _, hasEnum := v["enum"]; !hasEnum {
+					cleaned["enum"] = []any{val}
+				}
 				continue
 			}
 
@@ -111,8 +126,39 @@ func cleanJSONSchema(schema any) any {
 				continue
 			}
 
-			// Recursively clean sub-schemas (properties, items, etc.)
-			cleaned[key] = cleanJSONSchema(val)
+			switch key {
+			case "properties":
+				props, ok := val.(map[string]any)
+				if !ok {
+					continue
+				}
+				cleanedProps := make(map[string]any, len(props))
+				for name, prop := range props {
+					if cleanedProp, ok := cleanJSONSchema(prop).(map[string]any); ok {
+						cleanedProps[name] = cleanedProp
+					}
+				}
+				cleaned["properties"] = cleanedProps
+			case "enum":
+				cleaned["enum"] = val
+			case "items":
+				if items, ok := val.([]any); ok {
+					if len(items) > 0 {
+						cleaned["items"] = cleanJSONSchema(items[0])
+					}
+					continue
+				}
+				cleaned["items"] = cleanJSONSchema(val)
+			default:
+				// Recursively clean sub-schemas
+				cleaned[key] = cleanJSONSchema(val)
+			}
+		}
+
+		if nullable {
+			if _, exists := cleaned["nullable"]; !exists {
+				cleaned["nullable"] = true
+			}
 		}
 
 		return cleaned

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -238,5 +239,190 @@ func TestThoughtSignaturePreservation(t *testing.T) {
 	retrievedByName := GetThoughtSignature("different_id", "my_func", `{"param":"val"}`)
 	if retrievedByName != fakeSig {
 		t.Errorf("expected signature by name %s, got %s", fakeSig, retrievedByName)
+	}
+}
+
+func TestCleanJSONSchema(t *testing.T) {
+	schema := map[string]any{
+		"type":                 "object",
+		"title":                "ignored",
+		"$schema":              "https://json-schema.org/draft/2020-12/schema",
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"score": map[string]any{
+				"type":             "integer",
+				"exclusiveMinimum": 0,
+				"exclusiveMaximum": 100,
+				"minimum":          1,
+				"maximum":          99,
+			},
+			"type": map[string]any{
+				"type": "string",
+			},
+			"const": map[string]any{
+				"type": "integer",
+			},
+			"choice": map[string]any{
+				"type": []any{"string", "null"},
+			},
+			"metadata": map[string]any{
+				"type":                 "object",
+				"additionalProperties": true,
+			},
+			"tuple": map[string]any{
+				"type": "array",
+				"items": []any{
+					map[string]any{"type": "string", "format": "date-time"},
+					map[string]any{"type": "number"},
+				},
+			},
+			"mode": map[string]any{
+				"type": "string",
+				"enum": []any{
+					map[string]any{"type": "literal"},
+				},
+			},
+		},
+		"required": []any{"score"},
+	}
+
+	cleaned, ok := cleanJSONSchema(schema).(map[string]any)
+	if !ok {
+		t.Fatalf("expected cleaned schema map, got %T", cleanJSONSchema(schema))
+	}
+	for _, forbidden := range []string{"title", "$schema", "additionalProperties"} {
+		if _, exists := cleaned[forbidden]; exists {
+			t.Errorf("expected %q to be dropped", forbidden)
+		}
+	}
+
+	props, ok := cleaned["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected properties map, got %T", cleaned["properties"])
+	}
+
+	score, ok := props["score"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected score schema map, got %T", props["score"])
+	}
+	for _, forbidden := range []string{"exclusiveMinimum", "exclusiveMaximum"} {
+		if _, exists := score[forbidden]; exists {
+			t.Errorf("expected %q to be dropped", forbidden)
+		}
+	}
+	if score["minimum"] != 1 || score["maximum"] != 99 {
+		t.Errorf("expected minimum/maximum preserved, got %+v", score)
+	}
+
+	typeProp, ok := props["type"].(map[string]any)
+	if !ok || typeProp["type"] != "STRING" {
+		t.Errorf("expected property named type to remain a schema, got %#v", props["type"])
+	}
+	constProp, ok := props["const"].(map[string]any)
+	if !ok || constProp["type"] != "INTEGER" {
+		t.Errorf("expected property named const to remain a schema, got %#v", props["const"])
+	}
+
+	choice, ok := props["choice"].(map[string]any)
+	if !ok || choice["type"] != "STRING" || choice["nullable"] != true {
+		t.Errorf("expected nullable string type, got %#v", props["choice"])
+	}
+
+	metadata, ok := props["metadata"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected metadata schema map, got %T", props["metadata"])
+	}
+	if _, exists := metadata["additionalProperties"]; exists {
+		t.Errorf("expected nested additionalProperties to be dropped")
+	}
+
+	tuple, ok := props["tuple"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected tuple schema map, got %T", props["tuple"])
+	}
+	items, ok := tuple["items"].(map[string]any)
+	if !ok || items["type"] != "STRING" || items["format"] != nil {
+		t.Errorf("expected tuple items normalized to single cleaned schema, got %#v", tuple["items"])
+	}
+
+	mode, ok := props["mode"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected mode schema map, got %T", props["mode"])
+	}
+	enumValues, ok := mode["enum"].([]any)
+	if !ok || len(enumValues) != 1 {
+		t.Fatalf("expected enum preserved, got %#v", mode["enum"])
+	}
+	enumObj, ok := enumValues[0].(map[string]any)
+	if !ok || enumObj["type"] != "literal" {
+		t.Errorf("expected enum object values not to be schema-cleaned, got %#v", enumValues[0])
+	}
+}
+
+func TestConvertRequest_DropsUnsupportedSchemaKeywords(t *testing.T) {
+	req := &ChatCompletionRequest{
+		Model: "gemini-3.8-flash",
+		Messages: []ChatMessage{
+			{Role: "user", Content: "test"},
+			{
+				Role: "assistant",
+				ToolCalls: []ToolCall{
+					{
+						ID:   "call_empty_args",
+						Type: "function",
+						Function: FunctionCallData{
+							Name:      "tool_empty",
+							Arguments: `{}`,
+						},
+					},
+				},
+			},
+		},
+		Tools: []Tool{
+			{
+				Type: "function",
+				Function: FunctionPayload{
+					Name: "tool_empty",
+					Parameters: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"count": map[string]any{
+								"type":             "integer",
+								"exclusiveMinimum": 0,
+							},
+							"type": map[string]any{
+								"type": "string",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	inner, err := ConvertRequest(req)
+	if err != nil {
+		t.Fatalf("ConvertRequest failed: %v", err)
+	}
+
+	encoded, err := json.Marshal(inner)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	jsonStr := string(encoded)
+	if strings.Contains(jsonStr, "exclusiveMinimum") {
+		t.Errorf("expected exclusiveMinimum to be stripped: %s", jsonStr)
+	}
+	if !strings.Contains(jsonStr, `"args":{}`) {
+		t.Errorf("expected empty tool call args serialized as {}: %s", jsonStr)
+	}
+
+	props, ok := inner.Tools[0].FunctionDeclarations[0].Parameters["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected properties map, got %#v", inner.Tools[0].FunctionDeclarations[0].Parameters)
+	}
+	typeProp, ok := props["type"].(map[string]any)
+	if !ok || typeProp["type"] != "STRING" {
+		t.Errorf("expected property named type preserved, got %#v", props["type"])
 	}
 }
